@@ -8,7 +8,8 @@ bool SecureDocument::load(const std::span<const char16_t> text,
                           const encoding::TextEncoding encoding,
                           const encoding::NewlineInfo& newline,
                           const std::wstring& path) noexcept {
-    close();
+    // Validate and allocate before committing. A failed open must not destroy
+    // the current document or reset its path/encoding/dirty state.
     std::size_t line_length = 0;
     for (const char16_t value : text) {
         if (value == u'\n') line_length = 0;

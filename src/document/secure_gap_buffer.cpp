@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <utility>
 
 namespace mempad::document {
 namespace {
@@ -61,33 +62,43 @@ bool SecureGapBuffer::ensure_capacity(const std::size_t required) noexcept {
 }
 
 void SecureGapBuffer::move_gap(const std::size_t position) noexcept {
+    const std::size_t gap_size = gap_end_ - gap_begin_;
     if (position < gap_begin_) {
         const std::size_t distance = gap_begin_ - position;
         std::memmove(storage() + gap_end_ - distance, storage() + position,
                      distance * sizeof(char16_t));
-        security::secure_zero(storage() + position, distance * sizeof(char16_t));
         gap_begin_ = position;
         gap_end_ -= distance;
+        // memmove may overlap when distance exceeds gap_size. Only the
+        // vacated part inside the NEW gap may be wiped; the rest of the old
+        // source now contains live text. A zero-width gap must not wipe text.
+        security::secure_zero(storage() + gap_begin_,
+                              std::min(distance, gap_size) * sizeof(char16_t));
     } else if (position > gap_begin_) {
         const std::size_t distance = position - gap_begin_;
         std::memmove(storage() + gap_begin_, storage() + gap_end_,
                      distance * sizeof(char16_t));
-        security::secure_zero(storage() + gap_end_, distance * sizeof(char16_t));
         gap_begin_ += distance;
         gap_end_ += distance;
+        const std::size_t vacated = std::min(distance, gap_size);
+        security::secure_zero(storage() + gap_end_ - vacated,
+                              vacated * sizeof(char16_t));
     }
 }
 
 bool SecureGapBuffer::assign(const std::span<const char16_t> text) noexcept {
     if (text.size() > max_units) return false;
-    clear();
-    if (!ensure_capacity(text.size())) return false;
+    // Keep the current allocation intact until the new text is ready. Secure
+    // allocation can fail (lock limits, WER registration, crash-region slots).
+    SecureGapBuffer replacement;
+    if (!replacement.ensure_capacity(text.size())) return false;
     if (!text.empty()) {
-        std::memcpy(storage(), text.data(), text.size_bytes());
+        std::memcpy(replacement.storage(), text.data(), text.size_bytes());
     }
-    gap_begin_ = text.size();
-    gap_end_ = capacity_;
-    document_length_ = text.size();
+    replacement.gap_begin_ = text.size();
+    replacement.gap_end_ = replacement.capacity_;
+    replacement.document_length_ = text.size();
+    *this = std::move(replacement);
     return true;
 }
 

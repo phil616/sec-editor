@@ -50,7 +50,11 @@ mempad.exe [filename]
 
 Linux 核心测试：运行 `scripts/test-linux.sh`，或使用 CMake 构建 `mempad_tests` 并运行 CTest。
 
+数据完整性回归覆盖零宽度/小空隙的双向移动、远距离插入/删除/替换、扩容、6000 次固定种子编辑与字符串模型逐步比对、加载/编辑失败时保留旧内容，以及编辑后的 UTF-8/UTF-16 和换行格式往返。缺陷原因与审查记录见 [数据丢失问题审查](docs/data-loss-review.md)。
+
 Windows 原生交互测试：CMake 配置时添加 `-DMEMPAD_BUILD_EDITOR_TESTS=ON`，构建后运行 `mempad_editor_tests.exe`。测试窗口保持隐藏，不发送全局键盘输入或操作系统剪贴板；覆盖查找导航、正文/查询焦点、Unicode 输入、双击字符边缘、按词拖选、查找栏绘制和文档清空。
+
+原生测试还覆盖含 CJK、代理对、Tab 的 HTML/JSON 多行文档和超过 8192 UTF-16 单元布局检查点的长行，逐步核对编辑、滚动和绘制后的完整正文。
 
 ## Credits
 

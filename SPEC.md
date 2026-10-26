@@ -4,6 +4,10 @@
 
 打开路径：`CreateFileW` → 页保护的原始字节 `SecureAllocation` → 严格编码/换行分析 → 页保护的 UTF-16 解码区域 → `SecureGapBuffer`。原始和解码区域在返回前由 RAII 清零释放。
 
+文档加载先完成长度校验和新安全缓冲区的分配、复制，再替换当前文档。校验或分配失败时保留当前正文、路径、编码、换行和 dirty 状态；提交替换时旧分配按安全释放流程清零。
+
+Gap Buffer 移动允许源、目标区间重叠。搬移后只清零新空隙中腾出的范围，长度为 `min(移动距离, 空隙长度)`；向左移动清零新空隙头部，向右移动清零新空隙尾部。空隙长度为零时不清零正文。按原搬移距离清零旧源区间会破坏重叠目标中的有效正文。
+
 保存路径：Gap Buffer → 页保护的连续 UTF-16 区域 → 页保护的编码输出区域 → `CreateFileW(CREATE_ALWAYS)` → 循环 `WriteFile` → `FlushFileBuffers`。编码成功后才截断目标文件，不使用临时替换策略。
 
 复制路径：选区从 Gap Buffer 直接写入 Win32 `CF_UNICODETEXT` 所需的 `HGLOBAL`，内部 LF 转为 Windows CRLF，不建立普通堆正文字符串。`SetClipboardData` 成功后内存归 Windows 所有，超出现有安全内存模型；失败时尽力清零仍由应用持有的传输内存。
