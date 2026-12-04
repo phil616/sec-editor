@@ -726,6 +726,14 @@ fn main() -> Result<(), cpui::Error> {
     let (light, dark) = themes();
     cpui::run(
         Options::new("Mempad")
+            .icon(
+                cpui::Bitmap::from_rgba(
+                    64,
+                    64,
+                    &include_bytes!("../../resources/mempad-window-64.rgba")[..],
+                )
+                .expect("64x64 RGBA window icon"),
+            )
             .size(1000, 680)
             .min_size(570, 340)
             .themes(light, dark)
