@@ -1,0 +1,407 @@
+diff --git a/crates/cpui/src/app.rs b/crates/cpui/src/app.rs
+index c3fe275064de395b00edf90cc6362e4ea5895c80..07a0a8cfc5d35e721f2cd64b2c8a096aa86c148f 100644
+--- a/crates/cpui/src/app.rs
++++ b/crates/cpui/src/app.rs
+@@ -56,6 +56,17 @@ pub trait App: 'static {
+     /// Declares the interface of this frame.
+     fn ui(&mut self, ui: &mut Ui<'_>);
+ 
++    /// Receives the native window on creation, before its first frame.
++    ///
++    /// The window can be used to attach platform services. It is recreated after suspension
++    /// on platforms that discard their native surfaces.
++    fn window_created(&mut self, _window: &std::sync::Arc<winit::window::Window>, _waker: Waker) {}
++
++    /// Handles work requested by a waker before any window is redrawn.
++    ///
++    /// This also runs when a window is minimized.
++    fn wake(&mut self) {}
++
+     /// Paints an area declared with [`Ui::custom_area`].
+     fn paint(&mut self, tag: u32, frame: &mut Frame<'_>, rect: Rect) {
+         let _ = (tag, frame, rect);
+diff --git a/crates/cpui/src/app/runner.rs b/crates/cpui/src/app/runner.rs
+index b1f8968f1fc500debcc1972b8423c9e274a32a8c..62eaf2b93532161cf481ee0de3a674681dc77ba9 100644
+--- a/crates/cpui/src/app/runner.rs
++++ b/crates/cpui/src/app/runner.rs
+@@ -135,6 +135,13 @@ impl<A: App> Runner<A> {
+         if main {
+             self.shared.mark("accessibility attached");
+         }
++        let proxy = self.shared.proxy.clone();
++        self.app.window_created(
++            &window,
++            crate::app::Waker::new(move || {
++                let _ = proxy.send_event(Event::Wake);
++            }),
++        );
+         let view = &mut self.views[index];
+         view.surface = Some(Surface {
+             window,
+@@ -271,7 +278,10 @@ impl<A: App> ApplicationHandler<Event> for Runner<A> {
+     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Event) {
+         let trace = self.shared.trace;
+         match event {
+-            Event::Wake => self.redraw_all(),
++            Event::Wake => {
++                self.app.wake();
++                self.redraw_all();
++            }
+             Event::Appearance => {
+                 self.views.iter_mut().for_each(View::system_appearance_changed);
+             }
+diff --git a/crates/cpui/src/app/view.rs b/crates/cpui/src/app/view.rs
+index 9368724681953e08a5d9f12f882c90c82875d37e..cabbb0b375d7881f35d939bce28d52f297dd9e8d 100644
+--- a/crates/cpui/src/app/view.rs
++++ b/crates/cpui/src/app/view.rs
+@@ -402,7 +402,7 @@ impl View {
+         if let Some(text) = &output.clipboard {
+             platform::set_clipboard_text(text);
+             if trace {
+-                eprintln!("cpui: clipboard set, {} chars", text.chars().count());
++                eprintln!("cpui: clipboard set");
+             }
+         }
+         self.wake = output.wake;
+diff --git a/crates/cpui/src/context.rs b/crates/cpui/src/context.rs
+index f519c8b33cb99a0dfed3c6e864941758d9ce7345..c5b805591a3cb456b8b3d6091882e8e4ddf117d6 100644
+--- a/crates/cpui/src/context.rs
++++ b/crates/cpui/src/context.rs
+@@ -1030,7 +1030,7 @@ impl Context {
+ 
+         self.contain_modal_focus();
+         self.apply_deferred_focus();
+-        if self.input.keys.contains(&Key::Tab) {
++        if self.input.keys.contains(&Key::Tab) && !self.key_claimed(Key::Tab) {
+             self.move_focus();
+         }
+         self.move_in_menu();
+diff --git a/crates/cpui/src/file_dialog.rs b/crates/cpui/src/file_dialog.rs
+index 4c4f56714402ff53d11eb9022e996a91219a1dc5..f71cff545d094c456230bbe00c761dfbcff2d686 100644
+--- a/crates/cpui/src/file_dialog.rs
++++ b/crates/cpui/src/file_dialog.rs
+@@ -84,6 +84,8 @@ pub struct FileDialog {
+     pub file_name: Option<String>,
+     /// The file types to choose from. Empty allows any. On macOS all filters are merged into one.
+     pub filters: Vec<FileFilter>,
++    pub(crate) no_recent: bool,
++    pub(crate) report_cancel: bool,
+ }
+ 
+ impl FileDialog {
+@@ -94,9 +96,25 @@ impl FileDialog {
+             directory: None,
+             file_name: None,
+             filters: Vec::new(),
++            no_recent: false,
++            report_cancel: false,
+         }
+     }
+ 
++    /// On Windows, prevents adding the selected files to Recent Documents.
++    #[must_use]
++    pub fn without_recent(mut self) -> Self {
++        self.no_recent = true;
++        self
++    }
++
++    /// Reports a cancelled or unavailable dialog as an empty result.
++    #[must_use]
++    pub fn report_cancellation(mut self) -> Self {
++        self.report_cancel = true;
++        self
++    }
++
+     /// Creates a dialog that chooses one file.
+     ///
+     /// # Examples
+@@ -277,7 +295,8 @@ impl Ui<'_> {
+ 
+     /// Returns this frame's result of the file dialog opened with `key`.
+     ///
+-    /// Returns the chosen paths (one when saving), and none on cancel.
++    /// Returns the chosen paths (one when saving). Cancellation normally has no result.
++    /// With [report_cancellation](FileDialog::report_cancellation), it returns an empty slice.
+     ///
+     /// # Examples
+     ///
+diff --git a/crates/cpui/src/platform.rs b/crates/cpui/src/platform.rs
+index c583752ce0c9aa8fc87631bb9dacd0256c052793..e0fc38c24a05e40616115b19b51848ef86496b67 100644
+--- a/crates/cpui/src/platform.rs
++++ b/crates/cpui/src/platform.rs
+@@ -55,12 +55,27 @@ pub(crate) fn clipboard_text() -> Option<String> {
+     system_text().map(unix_newlines)
+ }
+ 
+-/// Writes `\r\n` newlines on Windows.
++/// Writes clipboard text, converting line endings on Windows.
+ pub(crate) fn set_clipboard_text(text: &str) {
+-    if cfg!(windows) {
+-        set_system_text(&windows_newlines(text));
+-    } else {
+-        set_system_text(text);
++    #[cfg(any(target_os = "android", target_arch = "wasm32"))]
++    set_system_text(text);
++    #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
++    let _ = try_set_clipboard_text(text);
++}
++
++pub(crate) fn try_set_clipboard_text(text: &str) -> bool {
++    #[cfg(windows)]
++    {
++        set_system_text(&windows_newlines(text))
++    }
++    #[cfg(not(any(windows, target_os = "android", target_arch = "wasm32")))]
++    {
++        set_system_text(text)
++    }
++    #[cfg(any(target_os = "android", target_arch = "wasm32"))]
++    {
++        let _ = text;
++        false
+     }
+ }
+ 
+@@ -72,6 +87,7 @@ fn unix_newlines(text: String) -> String {
+     }
+ }
+ 
++#[cfg(any(windows, test))]
+ fn windows_newlines(text: &str) -> String {
+     unix_newlines(text.to_owned()).replace('\n', "\r\n")
+ }
+@@ -82,6 +98,11 @@ pub(crate) type Done = Box<dyn FnOnce(Option<Vec<PathBuf>>) + Send>;
+ /// Shows a file dialog without blocking. Unsupported platforms report `None` at once.
+ #[cfg_attr(not(windows), allow(unused_variables))]
+ pub(crate) fn show_file_dialog(window: &Window, dialog: FileDialog, done: Done) {
++    let done: Done = if dialog.report_cancel {
++        Box::new(move |paths| done(Some(paths.unwrap_or_default())))
++    } else {
++        done
++    };
+     #[cfg(target_os = "macos")]
+     apple::show_file_dialog(dialog, done);
+     #[cfg(windows)]
+@@ -447,7 +468,7 @@ pub(crate) fn take_text(input: &mut Input, trace: bool) {
+     let events = android::take_text_events();
+     for event in events {
+         if trace {
+-            eprintln!("cpui: text {event:?}");
++            eprintln!("cpui: text input event");
+         }
+         match event {
+             TextEvent::Commit(text) => input.text.push_str(&text),
+diff --git a/crates/cpui/src/platform/apple/clipboard.rs b/crates/cpui/src/platform/apple/clipboard.rs
+index 437c5d5748c2a26d102ea3dddfa2e2f6b53642dc..45879ba166e60306e56142a300d54a267244948c 100644
+--- a/crates/cpui/src/platform/apple/clipboard.rs
++++ b/crates/cpui/src/platform/apple/clipboard.rs
+@@ -46,9 +46,9 @@ pub(crate) fn text() -> Option<String> {
+     }
+ }
+ 
+-pub(crate) fn set_text(text: &str) {
++pub(crate) fn set_text(text: &str) -> bool {
+     let Some(string) = ns_string(text) else {
+-        return;
++        return false;
+     };
+     // SAFETY: public pasteboard methods on the main thread; `string` is a valid NSString.
+     unsafe {
+@@ -56,12 +56,15 @@ pub(crate) fn set_text(text: &str) {
+         {
+             let board: *mut AnyObject = msg_send![class!(NSPasteboard), generalPasteboard];
+             let _: isize = msg_send![board, clearContents];
+-            let _: Bool = msg_send![board, setString: &*string, forType: NSPasteboardTypeString];
++            let written: Bool =
++                msg_send![board, setString: &*string, forType: NSPasteboardTypeString];
++            written.as_bool()
+         }
+         #[cfg(target_os = "ios")]
+         {
+             let board: *mut AnyObject = msg_send![class!(UIPasteboard), generalPasteboard];
+             let _: () = msg_send![board, setString: &*string];
++            !board.is_null()
+         }
+     }
+ }
+diff --git a/crates/cpui/src/platform/linux.rs b/crates/cpui/src/platform/linux.rs
+index ace0eca1492f6a900ae7ba2213d791a59eff8ac9..ca8a86872d8d596ec1dd31d3ecc677e81f9ea1bd 100644
+--- a/crates/cpui/src/platform/linux.rs
++++ b/crates/cpui/src/platform/linux.rs
+@@ -185,13 +185,24 @@ pub(crate) fn text() -> Option<String> {
+     replies.recv_timeout(TIMEOUT).ok()?
+ }
+ 
+-pub(crate) fn set_text(text: &str) {
++pub(crate) fn set_text(text: &str) -> bool {
+     let Some(x) = *X.get_or_init(connect) else {
+-        return;
++        return false;
+     };
+-    // Hold the lock until the ownership request is sent, so [`lost`] cannot interleave.
++    // Hold the lock until the ownership is confirmed, so selection requests see the new value.
+     let mut owned = x.owned.lock().unwrap_or_else(PoisonError::into_inner);
++    if x.conn
++        .set_selection_owner(x.window, x.atoms.clipboard, CURRENT_TIME)
++        .ok()
++        .is_none_or(|request| request.check().is_err())
++        || x.conn
++            .get_selection_owner(x.atoms.clipboard)
++            .ok()
++            .and_then(|reply| reply.reply().ok())
++            .is_none_or(|reply| reply.owner != x.window)
++    {
++        return false;
++    }
+     *owned = Some(text.to_owned());
+-    let _ = x.conn.set_selection_owner(x.window, x.atoms.clipboard, CURRENT_TIME);
+-    let _ = x.conn.flush();
++    true
+ }
+diff --git a/crates/cpui/src/platform/windows.rs b/crates/cpui/src/platform/windows.rs
+index 49c1ac971d61976626e211ec465c3333f17369ee..cb9c3074f5f48e86b8a5aed9e51f9b2078fc1918 100644
+--- a/crates/cpui/src/platform/windows.rs
++++ b/crates/cpui/src/platform/windows.rs
+@@ -10,13 +10,14 @@ mod file_dialog;
+ 
+ pub(crate) use file_dialog::{raise as raise_file_dialog, show as show_file_dialog};
+ 
+-use windows_sys::Win32::Foundation::GlobalFree;
++use windows_sys::Win32::Foundation::{GlobalFree, HWND};
+ use windows_sys::Win32::System::DataExchange::{
+     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+ };
+ use windows_sys::Win32::System::Memory::{
+     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+ };
++use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+ 
+ /// NUL-terminated UTF-16 text.
+ const CF_UNICODETEXT: u32 = 13;
+@@ -26,11 +27,11 @@ const OPEN_ATTEMPTS: u32 = 5;
+ const OPEN_RETRY: std::time::Duration = std::time::Duration::from_millis(5);
+ 
+ /// Runs `f` with the clipboard open; `None` if it stays busy.
+-fn with_clipboard<R>(f: impl FnOnce() -> Option<R>) -> Option<R> {
++fn with_clipboard<R>(owner: HWND, f: impl FnOnce() -> Option<R>) -> Option<R> {
+     for attempt in 0..OPEN_ATTEMPTS {
+-        // SAFETY: opened without an owner window and, once open, closed whatever `f` returns.
++        // SAFETY: opened with the supplied owner and, once open, closed whatever `f` returns.
+         unsafe {
+-            if OpenClipboard(std::ptr::null_mut()) != 0 {
++            if OpenClipboard(owner) != 0 {
+                 let result = f();
+                 CloseClipboard();
+                 return result;
+@@ -44,7 +45,7 @@ fn with_clipboard<R>(f: impl FnOnce() -> Option<R>) -> Option<R> {
+ }
+ 
+ pub(crate) fn text() -> Option<String> {
+-    with_clipboard(|| {
++    with_clipboard(std::ptr::null_mut(), || {
+         // SAFETY: the clipboard is open; the valid handle is locked, read as UTF-16 up to a NUL
+         // within `GlobalSize` (other programs may omit the NUL), then unlocked.
+         unsafe {
+@@ -66,13 +67,17 @@ pub(crate) fn text() -> Option<String> {
+     })
+ }
+ 
+-pub(crate) fn set_text(text: &str) {
++pub(crate) fn set_text(text: &str) -> bool {
+     let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+-    with_clipboard(|| {
++    // SAFETY: GetActiveWindow returns the calling UI thread's window or null.
++    let owner = unsafe { GetActiveWindow() };
++    if owner.is_null() {
++        return false;
++    }
++    with_clipboard(owner, || {
+         // SAFETY: the clipboard is open; NUL-terminated UTF-16 is written to movable global memory,
+         // which the system owns once handed over; it is freed here if that fails.
+         unsafe {
+-            EmptyClipboard();
+             let memory = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2);
+             if memory.is_null() {
+                 return None;
+@@ -84,10 +89,12 @@ pub(crate) fn set_text(text: &str) {
+             }
+             std::ptr::copy_nonoverlapping(wide.as_ptr(), data, wide.len());
+             GlobalUnlock(memory);
+-            if SetClipboardData(CF_UNICODETEXT, memory).is_null() {
++            if EmptyClipboard() == 0 || SetClipboardData(CF_UNICODETEXT, memory).is_null() {
+                 GlobalFree(memory);
++                return None;
+             }
+             Some(())
+         }
+-    });
++    })
++    .is_some()
+ }
+diff --git a/crates/cpui/src/platform/windows/file_dialog.rs b/crates/cpui/src/platform/windows/file_dialog.rs
+index abd160bf6da8170a36933183303754045bec22b4..89f66419991c134ffbd7295cb9d8bffb64856de0 100644
+--- a/crates/cpui/src/platform/windows/file_dialog.rs
++++ b/crates/cpui/src/platform/windows/file_dialog.rs
+@@ -15,8 +15,8 @@ use windows_sys::Win32::System::Com::{
+ };
+ use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+ use windows_sys::Win32::UI::Controls::Dialogs::{
+-    GetOpenFileNameW, GetSaveFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST,
+-    OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
++    GetOpenFileNameW, GetSaveFileNameW, OFN_ALLOWMULTISELECT, OFN_DONTADDTORECENT, OFN_EXPLORER,
++    OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+ };
+ use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+ use windows_sys::Win32::UI::Shell::{
+@@ -185,6 +185,9 @@ fn file(owner: HWND, dialog: &FileDialog) -> Option<Vec<PathBuf>> {
+     let title = dialog.title.as_ref().map(wide);
+     let directory = dialog.directory.as_ref().map(wide);
+     let mut flags = OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST;
++    if dialog.no_recent {
++        flags |= OFN_DONTADDTORECENT;
++    }
+     flags |= if save {
+         OFN_OVERWRITEPROMPT
+     } else {
+diff --git a/crates/cpui/src/ui.rs b/crates/cpui/src/ui.rs
+index b31117fe1281340c1337fa49edb1690486dca089..3675c086db5637d097222e7ab48136b16eb9a99c 100644
+--- a/crates/cpui/src/ui.rs
++++ b/crates/cpui/src/ui.rs
+@@ -430,6 +430,17 @@ impl<'a> Ui<'a> {
+         self.ctx.grabbers.push(response.id);
+     }
+ 
++    /// Returns the consecutive primary press count when this frame's press targets the widget.
++    ///
++    /// This is available before release, for dragging a selection by words after a double press.
++    pub fn press_count_on(&self, response: &Response) -> u32 {
++        if self.ctx.input.pressed && (response.pressed() || response.clicked()) {
++            self.ctx.clicks.max(1)
++        } else {
++            0
++        }
++    }
++
+     /// Focuses the widget of `response` (this or the previous frame) and scrolls it into view.
+     ///
+     /// Takes effect this frame. Widgets that cannot take focus, such as disabled ones, ignore it.
+@@ -497,6 +508,19 @@ impl<'a> Ui<'a> {
+         self.ctx.clipboard = Some(text.to_string());
+     }
+ 
++    /// Writes the system clipboard immediately and reports whether it accepted the text.
++    ///
++    /// Use this for a cut operation before deleting the selection. Returns false on hosts
++    /// without synchronous clipboard support.
++    pub fn try_copy_text(&mut self, text: &str) -> bool {
++        if crate::platform::try_set_clipboard_text(text) {
++            self.ctx.clipboard = None;
++            true
++        } else {
++            false
++        }
++    }
++
+     /// Reads the clipboard's text (the X11 clipboard on Linux), `None` if it holds none. Text
+     /// copied earlier in this frame is returned, though it is written only after the frame.
+     ///

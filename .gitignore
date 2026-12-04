@@ -6,3 +6,6 @@
 *.user
 *.swp
 *~
+
+/target/
+/.deps/

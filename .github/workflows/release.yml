@@ -6,7 +6,7 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -14,74 +14,56 @@ concurrency:
 
 jobs:
   windows-release:
-    name: Windows x64 release
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    name: Test and release Mempad for Windows x64
+    runs-on: windows-2025
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
 
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Validate tag against project version
-        shell: bash
+      - name: Validate tag and prepare sources
         run: |
-          set -euo pipefail
-          project_version="$(sed -nE \
-            's/^project\(SafeEditor VERSION ([0-9]+\.[0-9]+\.[0-9]+) LANGUAGES CXX\)$/\1/p' \
-            CMakeLists.txt)"
-          if [[ -z "${project_version}" ]]; then
-            echo "Unable to read the project version from CMakeLists.txt." >&2
-            exit 1
-          fi
-          expected_tag="v${project_version}"
-          if [[ "${GITHUB_REF_NAME}" != "${expected_tag}" ]]; then
-            echo "Tag ${GITHUB_REF_NAME} does not match project version ${expected_tag}." >&2
-            exit 1
-          fi
+          version="$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          [[ "$GITHUB_REF_NAME" == "v$version" ]]
+          ./scripts/prepare-deps.sh
+          rustup toolchain install 1.94.0 --profile minimal --target x86_64-pc-windows-msvc
 
-      - name: Install Windows cross-compiler
-        shell: bash
+      - name: Test and build
         run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install --yes cmake ninja-build mingw-w64
+          cargo +1.94.0 test --locked --release --target x86_64-pc-windows-msvc
+          cargo +1.94.0 build --locked --release --target x86_64-pc-windows-msvc
 
-      - name: Build Windows release
-        shell: bash
-        run: ./scripts/build-windows.sh
-
-      - name: Package release assets
-        id: package
-        shell: bash
+      - name: Package executable, documentation and licenses
         run: |
-          set -euo pipefail
           archive="mempad-${GITHUB_REF_NAME}-windows-x64.zip"
-          checksum="${archive}.sha256"
-          (
-            cd dist
-            cmake -E tar cf "${archive}" --format=zip -- \
-              "mempad.exe" README.md SECURITY.md UNICODE-LICENSE.txt
-            sha256sum "${archive}" > "${checksum}"
-          )
-          echo "archive=dist/${archive}" >> "${GITHUB_OUTPUT}"
-          echo "checksum=dist/${checksum}" >> "${GITHUB_OUTPUT}"
+          mkdir -p dist/package/licenses dist/package/docs
+          cp target/x86_64-pc-windows-msvc/release/mempad.exe dist/package/
+          cp README.md SECURITY.md dist/package/
+          cp docs/persistence-audit.md dist/package/docs/
+          cp LICENSE UNICODE-LICENSE.txt dist/package/licenses/
+          for dep in Winc cpui; do
+            cp ".deps/$dep/LICENSE" "dist/package/licenses/$dep-LICENSE"
+            cp ".deps/$dep/NOTICE" "dist/package/licenses/$dep-NOTICE"
+          done
+          (cd dist/package && python -m zipfile -c "../$archive" mempad.exe README.md SECURITY.md docs licenses)
+          cd dist
+          python -m zipfile -t "$archive"
+          sha256sum "$archive" > "$archive.sha256"
 
-      - name: Create or update GitHub Release
-        shell: bash
+      - name: Publish release with verified assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
-          tag="${GITHUB_REF_NAME}"
-          assets=(
-            "${{ steps.package.outputs.archive }}"
-            "${{ steps.package.outputs.checksum }}"
-          )
-          if gh release view "${tag}" >/dev/null 2>&1; then
-            gh release upload "${tag}" "${assets[@]}" --clobber
-          else
-            gh release create "${tag}" "${assets[@]}" \
-              --verify-tag \
-              --generate-notes \
-              --title "安全编辑器 ${tag}"
-          fi
+          tag="$GITHUB_REF_NAME"
+          archive="dist/mempad-${tag}-windows-x64.zip"
+          gh release create "$tag" "$archive" "$archive.sha256" --verify-tag --draft --notes-from-tag --title "Mempad $tag"
+          gh release edit "$tag" --draft=false --latest

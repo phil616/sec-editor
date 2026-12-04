@@ -1,4 +1,61 @@
-# 安全编辑器
+# Mempad
+
+Mempad 是基于 Winc 文本内核与 CPUI 的单文档纯文本编辑器。界面沿用 Winc 的晴空与墨蓝配色，包含单个文档标签、行号、当前行高亮、查找栏和状态栏。正文使用 CPUI 的等宽字体栈、系统字体回退及输入法接口，绘制限于视口中的行。
+
+## 构建和运行
+
+本目录用 Cargo 构建新版。首次构建时在 Bash（Windows 可用 Git Bash）中运行依赖准备脚本。它将固定版本的 Winc、CPUI 和 Mempad 的 CPUI 补丁安装到本地 `.deps/`。发布构建使用 Rust 1.94.0。
+
+```sh
+./scripts/prepare-deps.sh
+cargo run --locked
+cargo run --locked -- path/to/file.txt
+cargo build --locked --release
+cargo test --locked
+```
+
+发布产物位于 `target/release/mempad`（Windows 为 `mempad.exe`）。可从菜单、拖放或命令行打开文件。Windows 上的“打开”和“另存为”使用系统文件对话框。支持 UTF-8（有或无 BOM）和带 BOM 的 UTF-16 LE/BE。保存沿用原编码，保留已有换行，新增行使用检测到的主要换行格式。
+
+Mempad 支持超过 10 MiB 的文本。打开文件时分块解码到内存，超长单行只排版当前横向视口附近的文字。文件大小受可用内存约束，编辑期间不创建临时文件。
+
+## 编辑和窗口操作
+
+| 操作 | 快捷键 |
+| --- | --- |
+| 新建 / 打开 / 关闭文档 / 退出 | Ctrl+N / Ctrl+O / Ctrl+W / Ctrl+Q |
+| 保存 / 另存为 / 从磁盘重读 | Ctrl+S / Ctrl+Shift+S / Ctrl+Shift+R |
+| 在资源管理器中显示（Windows） | Ctrl+Shift+E |
+| 查找 / 下一处 / 上一处 | Ctrl+F / F3 / Shift+F3 |
+| 跳到指定行或行列 | Ctrl+G，输入 `行` 或 `行:列` |
+| 撤销 / 重做 | Ctrl+Z / Ctrl+Shift+Z 或 Ctrl+Y |
+| 复制行 / 删除行 | Ctrl+D / Ctrl+Shift+K |
+| 上移行 / 下移行 | Ctrl+Shift+↑ / Ctrl+Shift+↓ |
+| 缩进 / 减少缩进 | Tab / Shift+Tab |
+| 缩放字号 / 恢复默认 | Ctrl+=、Ctrl+- / Ctrl+0 |
+| 全屏 / 遮挡正文 | F11 / Ctrl+Shift+L |
+| 聚焦菜单栏 / 关于 | F10 / F1 |
+
+macOS 使用 Command 代替表中的 Ctrl。查找框支持 Enter 和 Shift+Enter 切换结果，Esc 关闭查找。Shift+滚轮横向滚动。双击按词选择，三击按行选择，按住拖动可扩展选区。编辑菜单和正文右键菜单提供剪贴板命令；格式菜单提供字体、Tab 缩进和 INI/ENV 着色；视图菜单提供主题、全屏和置顶。切换文档或退出时，可选择保存、放弃或取消。
+
+## Windows 桌面集成
+
+- **文件 → 在资源管理器中显示** 打开所在文件夹并选中当前文件。
+- **文件 → 安装或卸载 Windows 打开方式扩展** 管理当前用户的打开方式与右键菜单。安装使用当前可执行文件的路径，可在移动程序后重新安装。注册项限定为 Mempad，自带的文件类型默认应用保持原样。
+- **底部状态栏「安全」→ 屏幕捕获保护** 启用运行时保护。状态栏显示 Windows 接受的保护模式。较旧的 Windows 可能以遮黑方式处理兼容的捕获请求。设置仅作用于 Mempad 主窗口，操作系统、显卡驱动和其他捕获途径仍有各自的行为。
+- Windows 会话锁定、挂起或结束会请求清除文档、查找和撤销历史。再次查看时需恢复显示。临时遮挡也可手动切换，手动遮挡会保留文档。
+- Windows 文件对话框抑制将所选文件加入“最近文档”。系统文件对话框、资源管理器与剪贴板仍可能保留各自的使用记录。
+
+## 内存和保存
+
+状态栏常驻显示保存策略。点击盾牌可查看内存保护范围和当前平台支持的安全操作。正文、输入法、剪贴板与系统记录的检查结果见 [敏感数据落盘审计](docs/persistence-audit.md)。
+
+打开、编辑、查找、撤销及切换主题都在进程内完成。正文只在用户主动保存时写入指定目标，无自动保存、恢复文件或持久化编辑历史。Windows 另存为使用系统的覆盖确认，其他平台的路径对话框只创建新文件。覆盖时直接写目标，因此写入中断可能使目标内容不完整。显式安装或卸载扩展会更新当前用户的注册表。
+
+新版使用普通进程内存。锁屏清理和截图保护属于运行时应用行为，系统交换区、转储和内存残留仍受操作系统与分配器管理。需要原有的 Windows 锁页、WER 排除和清零机制时，使用 CMake 版及其 [安全说明](SECURITY.md)。
+
+新版 Cargo 目标以 GPL-3.0-or-later 发布，使用 [Winc](https://github.com/DEEIX-AI/Winc/blob/5fd20a1d259be4a5ec79c241a7625160ae41bd11/LICENSE) 和 [CPUI](https://github.com/DEEIX-AI/cpui/blob/bcdaa13aae5301eb2964042f968a9532187f87b8/LICENSE) 依赖。下方保留以 CMake 构建的旧版说明。
+
+# 旧版安全编辑器
 
 安全编辑器是一个面向 Windows 10 1703 及更高版本、Windows 11 的小型原生纯文本编辑器。它用于查看和编辑私钥、Token 与配置密钥等敏感文本；界面完全使用 Win32/GDI 自绘，不使用 EDIT、RichEdit、Scintilla 或第三方文本控件。
 

@@ -1,0 +1,38 @@
+[package]
+name = "mempad"
+version = "1.0.10"
+edition = "2024"
+rust-version = "1.89"
+license = "GPL-3.0-or-later"
+publish = false
+
+[[bin]]
+name = "mempad"
+path = "src/mempad/main.rs"
+
+[dependencies]
+cpui = { path = ".deps/cpui/crates/cpui" }
+cpui-render = { path = ".deps/cpui/crates/cpui-render" }
+ropey = { version = "1.6", default-features = false, features = ["simd", "cr_lines"] }
+winc-core = { path = ".deps/Winc/crates/winc-core" }
+
+[target.'cfg(windows)'.dependencies]
+winit = "0.30"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_SystemServices",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
