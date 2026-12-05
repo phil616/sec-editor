@@ -1086,7 +1086,7 @@ dependencies = [
 
 [[package]]
 name = "mempad"
-version = "1.0.11"
+version = "1.0.12"
 dependencies = [
  "cpui",
  "cpui-render",

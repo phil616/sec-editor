@@ -116,11 +116,19 @@ impl Encoding {
     }
 }
 
+pub struct LineEdit {
+    pub before: u64,
+    pub after: u64,
+    pub line: usize,
+    pub column: usize,
+}
+
 #[derive(Default)]
 pub struct Document {
     pub text: Rope,
     pub selection: Selection,
     pub history: History,
+    pub line_edit: Option<LineEdit>,
     pub path: Option<PathBuf>,
     pub ending: LineEnding,
     encoding: Encoding,
@@ -184,9 +192,26 @@ impl Document {
     }
 
     pub fn apply(&mut self, transaction: Transaction) {
+        let before = self.history.version();
+        let line = match transaction.changes.as_slice() {
+            [change]
+                if !change.removed.contains(['\r', '\n'])
+                    && !change.inserted.contains(['\r', '\n']) =>
+            {
+                let line = self.text.char_to_line(change.start);
+                Some((line, change.start - self.text.line_to_char(line)))
+            }
+            _ => None,
+        };
         self.selection = transaction.after;
         transaction.apply(&mut self.text);
         self.history.push(transaction);
+        self.line_edit = line.map(|(line, column)| LineEdit {
+            before,
+            after: self.history.version(),
+            line,
+            column,
+        });
     }
 
     pub fn name(&self) -> String {

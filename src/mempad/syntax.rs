@@ -12,7 +12,14 @@ pub fn applies(path: Option<&Path>) -> bool {
     })
 }
 
-pub fn paint(p: &mut Painter<'_>, fonts: &FontSystem, font: Font, at: (f32, f32), line: &str) {
+pub fn paint(
+    p: &mut Painter<'_>,
+    fonts: &FontSystem,
+    font: Font,
+    at: (f32, f32),
+    line: &str,
+    visible: std::ops::Range<usize>,
+) {
     let theme = *p.theme();
     let dark = theme.is_dark();
     let comment = if dark { 0x8c9098 } else { 0x646772 };
@@ -24,14 +31,14 @@ pub fn paint(p: &mut Painter<'_>, fonts: &FontSystem, font: Font, at: (f32, f32)
     // Draw tokens separately only when the line has LTR ordering. Keep complex bidirectional
     // lines and unusually long lines on the renderer's single-run path.
     if line.len() > 4096 || !line.is_ascii() {
-        p.text(font, at, line, theme.foreground);
+        p.text(font, at, &line[visible], theme.foreground);
         return;
     }
     let trimmed = line.trim_start();
     if trimmed.starts_with(['#', ';']) {
-        p.text(font, at, line, Color::hex(comment));
+        p.text(font, at, &line[visible], Color::hex(comment));
     } else if trimmed.starts_with('[') && trimmed.ends_with(']') {
-        p.text(font, at, line, Color::hex(name));
+        p.text(font, at, &line[visible], Color::hex(name));
     } else if let Some(equal) = line.find('=') {
         let (value, comment_start) = split_value(&line[equal + 1..]);
         let value = value.trim();
@@ -44,19 +51,25 @@ pub fn paint(p: &mut Painter<'_>, fonts: &FontSystem, font: Font, at: (f32, f32)
         };
         let end = comment_start.map_or(line.len(), |index| equal + 1 + index);
         let mut x = at.0;
+        let mut byte = 0;
         for (text, color) in [
             (&line[..equal], Color::hex(name)),
             (&line[equal..equal + 1], Color::hex(operator)),
             (&line[equal + 1..end], amount),
             (&line[end..], Color::hex(comment)),
         ] {
-            if !text.is_empty() {
+            let end = byte + text.len();
+            let from = visible.start.max(byte);
+            let to = visible.end.min(end);
+            byte = end;
+            if from < to {
+                let text = &line[from..to];
                 p.text(font, (x, at.1), text, color);
                 x += fonts.measure(font, text);
             }
         }
     } else {
-        p.text(font, at, line, theme.foreground);
+        p.text(font, at, &line[visible], theme.foreground);
     }
 }
 

@@ -8,6 +8,9 @@ use winc_core::{
 
 use crate::document::Document;
 
+mod layout;
+use layout::{Layout, Track};
+
 const PAD: f32 = 10.0;
 const SCROLLBAR: f32 = 10.0;
 // Shape a bounded window of a long line. Keep pixel coordinates local to that window.
@@ -32,10 +35,13 @@ pub enum EditCommand {
 pub struct Editor {
     pub document: Document,
     top: f64,
-    first_col: usize,
-    left: f32,
+    layout: Layout,
+    left: f64,
+    pub wrap: bool,
     font_size: f32,
-    goal: Option<(usize, f32)>,
+    goal: Option<f64>,
+    // A soft break has two caret locations at the same document position.
+    upstream: Option<usize>,
     drag: Option<Drag>,
     pub focus: bool,
     pub has_focus: bool,
@@ -48,7 +54,8 @@ pub struct Editor {
 #[derive(Clone, Copy)]
 enum Drag {
     Selection(SelectionDrag),
-    Scrollbar(f32),
+    Vertical(f32),
+    Horizontal(f32),
 }
 
 #[derive(Clone, Copy)]
@@ -92,6 +99,7 @@ impl Editor {
     pub fn new(document: Document) -> Self {
         Self {
             document,
+            wrap: true,
             font_size: DEFAULT_FONT_SIZE,
             focus: true,
             ..Self::default()
@@ -100,6 +108,7 @@ impl Editor {
 
     pub fn replace(&mut self, document: Document) {
         *self = Self {
+            wrap: self.wrap,
             font_size: self.font_size,
             syntax_colors: self.syntax_colors,
             tab_indent: self.tab_indent,
@@ -125,6 +134,7 @@ impl Editor {
         let point = text.line_start(line) + col;
         self.document.selection = Selection::point(movement::snap_to_grapheme(text, point));
         self.goal = None;
+        self.upstream = None;
         self.reveal = true;
         self.focus = true;
     }
@@ -187,6 +197,7 @@ impl Editor {
             self.reveal = true;
         }
         self.goal = None;
+        self.upstream = None;
         self.focus = true;
         ui.request_repaint();
     }
@@ -212,6 +223,7 @@ impl Editor {
             kind,
         ));
         self.goal = None;
+        self.upstream = None;
         self.reveal = true;
     }
 
@@ -245,8 +257,11 @@ impl Editor {
             return;
         }
 
-        let max_top = self.max_top(rect.h, row);
-        self.top = self.top.min(max_top);
+        let width = Self::text_width(rect.w, gutter);
+        let height = (rect.h - SCROLLBAR).max(0.0);
+        let vertical = Track::new(height, self.layout.rows() as f64 * f64::from(row));
+        let horizontal = Track::new(width, self.layout.width);
+        let max_top = vertical.max;
         let mut redraw = false;
         let input = ui.input();
         if response.hovered() && (input.scroll != 0.0 || input.scroll_x != 0.0) {
@@ -256,28 +271,26 @@ impl Editor {
                 (input.scroll_x, input.scroll)
             };
             self.top = (self.top + f64::from(dy)).clamp(0.0, max_top);
-            if dx != 0.0 {
-                let y = input.pointer.map_or(0.0, |(_, y)| y - rect.y);
-                let line = self.line_at(y, row).min(self.document.text.len_lines() - 1);
-                self.scroll_x(line, dx, &fonts, font);
-            }
+            self.left = (self.left + f64::from(dx)).clamp(0.0, horizontal.max);
             redraw = true;
         }
 
         if let Some((x, y)) = input.pointer.map(|(x, y)| (x - rect.x, y - rect.y)) {
-            if response.hovered() && x < rect.w - SCROLLBAR && x >= gutter {
+            if response.hovered() && x < rect.w - SCROLLBAR && x >= gutter && y < height {
                 ui.set_cursor(CursorIcon::Text);
             }
             let input = ui.input();
             if response.hovered() && input.pressed {
-                if x >= rect.w - SCROLLBAR && max_top > 0.0 {
-                    let (start, height) = self.thumb(rect.h, row);
-                    let offset = if (start..=start + height).contains(&y) {
-                        y - start
-                    } else {
-                        height / 2.0
-                    };
-                    self.drag = Some(Drag::Scrollbar(offset));
+                if y >= height {
+                    if x >= gutter + PAD && x < rect.w - SCROLLBAR && horizontal.max > 0.0 {
+                        self.drag = Some(Drag::Horizontal(
+                            horizontal.grip(x - gutter - PAD, self.left),
+                        ));
+                    }
+                } else if x >= rect.w - SCROLLBAR {
+                    if max_top > 0.0 {
+                        self.drag = Some(Drag::Vertical(vertical.grip(y, self.top)));
+                    }
                 } else {
                     let pos = self.hit(x, y, &fonts, font, row, gutter);
                     let text = &self.document.text;
@@ -305,7 +318,7 @@ impl Editor {
                         let selection = drag.at(&self.document.text, pos);
                         redraw |= self.document.selection != selection;
                         self.document.selection = selection;
-                        if input.down && !(0.0..rect.h).contains(&y) {
+                        if input.down && !(0.0..height).contains(&y) {
                             self.top = (self.top + f64::from(if y < 0.0 { -row } else { row }))
                                 .clamp(0.0, max_top);
                             if self.top > 0.0 && self.top < max_top {
@@ -314,13 +327,13 @@ impl Editor {
                             redraw = true;
                         }
                     }
-                    Some(Drag::Scrollbar(offset)) => {
-                        let (_, height) = self.thumb(rect.h, row);
-                        let top =
-                            f64::from(((y - offset) / (rect.h - height).max(1.0)).clamp(0.0, 1.0))
-                                * max_top;
-                        redraw |= top != self.top;
-                        self.top = top;
+                    Some(Drag::Vertical(offset)) => {
+                        self.top = vertical.offset(y - offset);
+                        redraw = true;
+                    }
+                    Some(Drag::Horizontal(offset)) => {
+                        self.left = horizontal.offset(x - gutter - PAD - offset);
+                        redraw = true;
                     }
                     None => {}
                 }
@@ -331,37 +344,32 @@ impl Editor {
         }
 
         if response.focused() {
-            let page = (rect.h / row).floor().max(1.0) as isize;
-            self.keyboard(ui, &response, &fonts, font, page);
+            let page = (height / row).floor().max(1.0) as isize;
+            self.keyboard(ui, &response, &fonts, font, page, width);
         }
         if std::mem::take(&mut self.reveal) {
             let (line, col) = self
                 .document
                 .text
                 .pos_to_line_col(self.document.selection.head);
-            let y = line as f64 * f64::from(row);
+            self.layout
+                .update(&self.document, &fonts, font, width, self.wrap);
+            let (visual, segment) = self.layout.locate(
+                line,
+                col,
+                self.upstream == Some(self.document.selection.head),
+            );
+            let x = segment.caret(&self.document, line, col, &fonts, font);
+            let y = visual as f64 * f64::from(row);
             self.top = self
                 .top
-                .clamp(y - f64::from((rect.h - row).max(0.0)), y)
-                .clamp(0.0, max_top);
-            let length = self.document.text.line_len(line);
-            // Recenter before reaching a window edge. Absolute document columns remain integers
-            // even when the full line would span more pixels than an f32 can represent.
-            if length <= WINDOW_CHARS
-                || (self.first_col > 0 && col < self.first_col + WINDOW_CHARS / 4)
-                || col >= self.first_col + 3 * WINDOW_CHARS / 4
-            {
-                let first = col
-                    .saturating_sub(WINDOW_CHARS / 2)
-                    .min(length.saturating_sub(WINDOW_CHARS));
-                if first != self.first_col {
-                    self.first_col = first;
-                    self.left = 0.0;
-                }
-            }
-            let x = DisplayLine::new(&self.document, line, self.first_col).caret(&fonts, font, col);
-            let width = (rect.w - gutter - PAD * 2.0 - SCROLLBAR).max(1.0);
-            self.left = self.left.clamp(x - width, x).max(0.0);
+                .clamp(y - f64::from((height - row).max(0.0)), y)
+                .min((self.layout.rows() as f64 * f64::from(row) - f64::from(height)).max(0.0));
+            self.left = self
+                .left
+                .clamp(x - f64::from(width), x)
+                .max(0.0)
+                .min((self.layout.width - f64::from(width)).max(0.0));
             redraw = true;
         }
         if redraw {
@@ -395,6 +403,7 @@ impl Editor {
         fonts: &FontSystem,
         font: Font,
         page: isize,
+        width: f32,
     ) {
         let typed = ui.ime_on(response).map_or("", |ime| ime.text());
         if !typed.is_empty() {
@@ -456,10 +465,12 @@ impl Editor {
             if let Some(change) = change {
                 doc.apply(change);
                 self.goal = None;
+                self.upstream = None;
                 self.reveal = true;
                 continue;
             }
 
+            let mut upstream = None;
             let next = match key {
                 Key::Left if !extend && !selection.is_empty() => selection.from(),
                 Key::Right if !extend && !selection.is_empty() => selection.to(),
@@ -469,6 +480,19 @@ impl Editor {
                 Key::WordRight => movement::next_word(text, head),
                 Key::Home if command && !cfg!(target_os = "macos") => 0,
                 Key::End if command && !cfg!(target_os = "macos") => text.end_pos(),
+                Key::Home | Key::End if self.wrap => {
+                    self.layout.update(doc, fonts, font, width, self.wrap);
+                    let (_, segment) = self.layout.locate(line, col, self.upstream == Some(head));
+                    if key == Key::End {
+                        let pos = text.line_start(line) + segment.end;
+                        upstream = (segment.end < text.line_len(line)).then_some(pos);
+                        pos
+                    } else if segment.first == 0 {
+                        movement::smart_home(text, head).min(text.line_start(line) + segment.end)
+                    } else {
+                        text.line_start(line) + segment.first
+                    }
+                }
                 Key::Home => movement::smart_home(text, head),
                 Key::End => text.line_end(line),
                 Key::Up | Key::Down | Key::PageUp | Key::PageDown => {
@@ -478,24 +502,18 @@ impl Editor {
                         Key::PageUp => -page,
                         _ => page,
                     };
-                    let (first, x) = *self.goal.get_or_insert_with(|| {
-                        let first = if col < self.first_col || col >= self.first_col + WINDOW_CHARS
-                        {
-                            col.saturating_sub(WINDOW_CHARS / 2)
-                        } else {
-                            self.first_col
-                        };
-                        (
-                            first,
-                            DisplayLine::new(doc, line, first).caret(fonts, font, col),
-                        )
-                    });
-                    match line.checked_add_signed(delta) {
+                    self.layout.update(doc, fonts, font, width, self.wrap);
+                    let (visual, segment) =
+                        self.layout.locate(line, col, self.upstream == Some(head));
+                    let x = segment.caret(doc, line, col, fonts, font);
+                    let x = *self.goal.get_or_insert(x);
+                    match visual.checked_add_signed(delta) {
                         None => 0,
-                        Some(target) if target >= text.len_lines() => text.end_pos(),
+                        Some(target) if target >= self.layout.rows() => text.end_pos(),
                         Some(target) => {
-                            text.line_start(target)
-                                + DisplayLine::new(doc, target, first).index(fonts, font, x)
+                            let (pos, affinity) = self.layout.hit(doc, target, x, fonts, font);
+                            upstream = affinity;
+                            pos
                         }
                     }
                 }
@@ -510,6 +528,7 @@ impl Editor {
             if !matches!(key, Key::Up | Key::Down | Key::PageUp | Key::PageDown) {
                 self.goal = None;
             }
+            self.upstream = upstream;
             doc.selection = selection.moved_to(next, extend);
             self.reveal = true;
         }
@@ -523,24 +542,8 @@ impl Editor {
         }
     }
 
-    fn scroll_x(&mut self, line: usize, dx: f32, fonts: &FontSystem, font: Font) {
-        let length = self.document.text.line_len(line);
-        let mut left = self.left + dx;
-        if left < 0.0 && self.first_col > 0 {
-            let previous = self.first_col;
-            self.first_col = previous.min(length).saturating_sub(WINDOW_CHARS / 2);
-            let display = DisplayLine::new(&self.document, line, self.first_col);
-            left += display.caret(fonts, font, previous.min(length));
-        } else if dx > 0.0 && self.first_col + WINDOW_CHARS < length {
-            let display = DisplayLine::new(&self.document, line, self.first_col);
-            let next = self.first_col + WINDOW_CHARS / 2;
-            let offset = display.caret(fonts, font, next);
-            if left >= offset {
-                left -= offset;
-                self.first_col = next;
-            }
-        }
-        self.left = left.max(0.0);
+    fn text_width(w: f32, gutter: f32) -> f32 {
+        (w - gutter - PAD * 2.0 - SCROLLBAR).max(1.0)
     }
 
     fn line_at(&self, y: f32, row: f32) -> usize {
@@ -549,36 +552,38 @@ impl Editor {
             .max(0.0) as usize
     }
 
-    fn max_top(&self, height: f32, row: f32) -> f64 {
-        (self.document.text.len_lines() as f64 * f64::from(row) - f64::from(height)).max(0.0)
-    }
-
-    fn thumb(&self, height: f32, row: f32) -> (f32, f32) {
-        let total = self.document.text.len_lines() as f32 * row;
-        let size = (height * height / total).max(24.0).min(height);
-        let fraction = self.top / self.max_top(height, row).max(1.0);
-        ((height - size) * fraction as f32, size)
-    }
-
-    fn hit(&self, x: f32, y: f32, fonts: &FontSystem, font: Font, row: f32, gutter: f32) -> usize {
-        let line = self.line_at(y, row);
-        let doc = &self.document;
-        if line >= doc.text.len_lines() {
-            return doc.text.end_pos();
+    fn hit(
+        &mut self,
+        x: f32,
+        y: f32,
+        fonts: &FontSystem,
+        font: Font,
+        row: f32,
+        gutter: f32,
+    ) -> usize {
+        let visual = self.line_at(y, row);
+        if visual >= self.layout.rows() {
+            self.upstream = None;
+            return self.document.text.end_pos();
         }
-        let col = if x < gutter {
-            0
+        let x = if x < gutter {
+            0.0
         } else {
-            DisplayLine::new(doc, line, self.first_col).index(
-                fonts,
-                font,
-                x - gutter - PAD + self.left,
-            )
+            self.left + f64::from(x - gutter - PAD)
         };
-        doc.text.line_start(line) + col
+        let (pos, affinity) = self.layout.hit(&self.document, visual, x, fonts, font);
+        self.upstream = affinity;
+        pos
     }
 
-    fn paint(&self, p: &mut Painter<'_>, fonts: &FontSystem, font: Font, row: f32, gutter: f32) {
+    fn paint(
+        &mut self,
+        p: &mut Painter<'_>,
+        fonts: &FontSystem,
+        font: Font,
+        row: f32,
+        gutter: f32,
+    ) {
         let (w, h) = p.size();
         if w <= 0.0 || h <= 0.0 {
             return;
@@ -588,11 +593,42 @@ impl Editor {
         let focused = p.response().focused();
         let colorize = self.syntax_colors && crate::syntax::applies(doc.path.as_deref());
         let (active_line, active_col) = doc.text.pos_to_line_col(doc.selection.head);
-        let top = self.top.min(self.max_top(h, row));
-        let first = (top / f64::from(row)).floor() as usize;
-        let last =
-            (((top + f64::from(h)) / f64::from(row)).ceil() as usize).min(doc.text.len_lines());
-        let origin = gutter + PAD - self.left;
+        let width = Self::text_width(w, gutter);
+        let height = (h - SCROLLBAR).max(0.0);
+        // Anchor width-only reflow to the text the reader scrolled to.
+        let anchor = self
+            .layout
+            .wrap_width()
+            .filter(|&old| self.wrap && old != width)
+            .and_then(|_| {
+                let visual = self.line_at(0.0, row);
+                if visual >= self.layout.rows() {
+                    return None;
+                }
+                let (line, segments) = self.layout.row(visual);
+                (line < doc.text.len_lines()).then_some((
+                    line,
+                    segments[0].first,
+                    self.top % f64::from(row),
+                ))
+            });
+        self.layout.update(doc, fonts, font, width, self.wrap);
+        if let Some((line, col, offset)) = anchor {
+            let (visual, _) = self.layout.locate(line, col, false);
+            self.top = visual as f64 * f64::from(row) + offset;
+        }
+        let vertical = Track::new(height, self.layout.rows() as f64 * f64::from(row));
+        let horizontal = Track::new(width, self.layout.width);
+        self.top = self.top.min(vertical.max);
+        self.left = self.left.min(horizontal.max);
+        let (caret_row, caret_segment) = self.layout.locate(
+            active_line,
+            active_col,
+            self.upstream == Some(doc.selection.head),
+        );
+        let first = self.line_at(0.0, row);
+        let last = (((self.top + f64::from(height)) / f64::from(row)).ceil() as usize)
+            .min(self.layout.rows());
         let metrics = fonts.metrics(font);
         let offset = (row - metrics.ascent - metrics.descent) / 2.0;
         let active_bg = if theme.is_dark() {
@@ -603,98 +639,127 @@ impl Editor {
         p.rect(Rect::new(0.0, 0.0, w, h), theme.surface);
         p.opaque();
 
-        for line in first..last {
-            let y = (line as f64 * f64::from(row) - top) as f32;
+        for visual in first..last {
+            let (line, segments) = self.layout.row(visual);
+            let y = (visual as f64 * f64::from(row) - self.top) as f32;
             if line == active_line {
                 p.rect(Rect::new(0.0, y, w, row), active_bg);
             }
-            let display = DisplayLine::new(doc, line, self.first_col);
-            let line_start = doc.text.line_start(line);
-            let line_end = doc.text.line_end(line);
-            let selection = doc.selection.range();
-            let mut caret = None;
-            if focused && line == active_line && display.contains(active_col) {
-                caret = Some(origin + display.caret(fonts, font, active_col));
-                if let Some(ime) = p.ime().filter(|ime| !ime.preedit().is_empty()) {
-                    let composing = ime.preedit();
-                    let cursor = ime
-                        .preedit_cursor()
-                        .map_or(composing.len(), |range| range.end);
-                    let byte = display.byte(active_col);
-                    let (start, end) = if selection.start >= line_start && selection.end <= line_end
-                    {
-                        (
-                            display.byte(selection.start - line_start),
-                            display.byte(selection.end - line_start),
-                        )
-                    } else {
-                        (byte, byte)
-                    };
-                    let mut preview = display.text.clone();
-                    preview.replace_range(start..end, composing);
-                    let dir = Direction::of(&preview);
-                    let x = origin + fonts.caret_x(font, &preview, dir, start + cursor);
-                    p.text(font, (origin, y + offset), &preview, theme.foreground);
+            let skip = segments.partition_point(|s| s.x + s.width < self.left);
+            for segment in segments[skip..]
+                .iter()
+                .take_while(|s| s.x <= self.left + f64::from(width + PAD))
+            {
+                let origin = gutter + PAD + (segment.x - self.left) as f32;
+                let display = segment.display(doc, line);
+                let line_start = doc.text.line_start(line);
+                let line_end = doc.text.line_end(line);
+                let selection = doc.selection.range();
+                let mut caret = None;
+                if focused && visual == caret_row && segment.first == caret_segment.first {
+                    caret = Some(origin + display.caret(fonts, font, active_col));
+                    if let Some(ime) = p.ime().filter(|ime| !ime.preedit().is_empty()) {
+                        let composing = ime.preedit();
+                        let cursor = ime
+                            .preedit_cursor()
+                            .map_or(composing.len(), |range| range.end);
+                        let byte = display.byte(active_col);
+                        let (start, end) =
+                            if selection.start >= line_start && selection.end <= line_end {
+                                (
+                                    display.byte(selection.start - line_start),
+                                    display.byte(selection.end - line_start),
+                                )
+                            } else {
+                                (byte, byte)
+                            };
+                        let mut preview = display.text.clone();
+                        preview.replace_range(start..end, composing);
+                        let dir = Direction::of(&preview);
+                        let x = origin + fonts.caret_x(font, &preview, dir, start + cursor);
+                        p.text(font, (origin, y + offset), &preview, theme.foreground);
+                        fonts.selection_spans(
+                            font,
+                            &preview,
+                            dir,
+                            start..start + composing.len(),
+                            |a, b| {
+                                p.line(
+                                    (origin + a, y + row - 2.0),
+                                    (origin + b, y + row - 2.0),
+                                    1.0,
+                                    theme.accent,
+                                );
+                            },
+                        );
+                        let x = x.clamp(gutter.min(w), (w - SCROLLBAR).max(gutter.min(w)));
+                        p.rect(Rect::new(x, y + 3.0, 1.5, row - 6.0), theme.accent);
+                        p.ime_caret(Rect::new(x, y, 2.0, row));
+                        continue;
+                    }
+                }
+                if selection.start <= line_end
+                    && selection.end > line_start
+                    && !selection.is_empty()
+                {
+                    let low = display.byte(selection.start.saturating_sub(line_start));
+                    let high = display.byte(selection.end - line_start);
                     fonts.selection_spans(
                         font,
-                        &preview,
-                        dir,
-                        start..start + composing.len(),
+                        &display.text,
+                        display.direction(),
+                        low..high,
                         |a, b| {
-                            p.line(
-                                (origin + a, y + row - 2.0),
-                                (origin + b, y + row - 2.0),
-                                1.0,
-                                theme.accent,
-                            );
+                            p.rect(Rect::new(origin + a, y, b - a, row), theme.selection);
                         },
                     );
-                    let x = x.clamp(gutter.min(w), (w - SCROLLBAR).max(gutter.min(w)));
+                    if selection.end > line_end
+                        && line + 1 < doc.text.len_lines()
+                        && display.contains(line_end - line_start)
+                    {
+                        let x = origin + display.caret(fonts, font, line_end - line_start);
+                        p.rect(
+                            Rect::new(x, y, fonts.measure(font, " "), row),
+                            theme.selection,
+                        );
+                    }
+                }
+                if colorize && line_end - line_start <= WINDOW_CHARS {
+                    let full;
+                    let source = if segment.first == 0 && segment.end == line_end - line_start {
+                        &display
+                    } else {
+                        full = DisplayLine::new(doc, line, 0, line_end - line_start, 0);
+                        &full
+                    };
+                    crate::syntax::paint(
+                        p,
+                        fonts,
+                        font,
+                        (origin, y + offset),
+                        &source.text,
+                        source.byte(segment.first)..source.byte(segment.end),
+                    );
+                } else {
+                    p.text(font, (origin, y + offset), &display.text, theme.foreground);
+                }
+                if let Some(x) = caret.filter(|x| (gutter..w - SCROLLBAR).contains(x)) {
                     p.rect(Rect::new(x, y + 3.0, 1.5, row - 6.0), theme.accent);
                     p.ime_caret(Rect::new(x, y, 2.0, row));
-                    continue;
                 }
-            }
-            if selection.start <= line_end && selection.end > line_start && !selection.is_empty() {
-                let low = display.byte(selection.start.saturating_sub(line_start));
-                let high = display.byte(selection.end - line_start);
-                fonts.selection_spans(
-                    font,
-                    &display.text,
-                    display.direction(),
-                    low..high,
-                    |a, b| {
-                        p.rect(Rect::new(origin + a, y, b - a, row), theme.selection);
-                    },
-                );
-                if selection.end > line_end
-                    && line + 1 < doc.text.len_lines()
-                    && display.contains(line_end - line_start)
-                {
-                    let x = origin + display.caret(fonts, font, line_end - line_start);
-                    p.rect(
-                        Rect::new(x, y, fonts.measure(font, " "), row),
-                        theme.selection,
-                    );
-                }
-            }
-            if colorize && display.first == 0 && display.contains(line_end - line_start) {
-                crate::syntax::paint(p, fonts, font, (origin, y + offset), &display.text);
-            } else {
-                p.text(font, (origin, y + offset), &display.text, theme.foreground);
-            }
-            if let Some(x) = caret.filter(|x| (gutter..w - SCROLLBAR).contains(x)) {
-                p.rect(Rect::new(x, y + 3.0, 1.5, row - 6.0), theme.accent);
-                p.ime_caret(Rect::new(x, y, 2.0, row));
             }
         }
 
         p.rect(Rect::new(0.0, 0.0, gutter, h), theme.surface);
         p.line((gutter, 0.0), (gutter, h), 1.0, theme.border);
-        for line in first..last {
-            let y = (line as f64 * f64::from(row) - top) as f32;
+        for visual in first..last {
+            let (line, segments) = self.layout.row(visual);
+            let y = (visual as f64 * f64::from(row) - self.top) as f32;
             if line == active_line {
                 p.rect(Rect::new(0.0, y, gutter - 1.0, row), active_bg);
+            }
+            if segments[0].first != 0 {
+                continue;
             }
             let number = (line + 1).to_string();
             let x = gutter - 13.0 - fonts.measure(font, &number);
@@ -707,9 +772,22 @@ impl Editor {
         }
 
         p.rect(Rect::new(w - SCROLLBAR, 0.0, SCROLLBAR, h), theme.surface);
-        if self.max_top(h, row) > 0.0 {
-            let (y, height) = self.thumb(h, row);
-            p.rounded(Rect::new(w - 7.0, y, 5.0, height), 2.5, theme.border_strong);
+        p.rect(Rect::new(0.0, height, w, SCROLLBAR), theme.surface);
+        let (y, length) = vertical.thumb(self.top);
+        if vertical.max > 0.0 {
+            p.rounded(
+                Rect::new(w - 8.0, y, 6.0, length),
+                3.0,
+                theme.muted_foreground,
+            );
+        }
+        if horizontal.max > 0.0 {
+            let (x, length) = horizontal.thumb(self.left);
+            p.rounded(
+                Rect::new(gutter + PAD + x, height + 2.0, length, 6.0),
+                3.0,
+                theme.muted_foreground,
+            );
         }
     }
 }
@@ -731,25 +809,15 @@ struct DisplayLine {
     first: usize,
     text: String,
     boundaries: Vec<usize>,
+    end_cell: usize,
 }
 
 impl DisplayLine {
-    fn new(document: &Document, line: usize, first_col: usize) -> Self {
+    fn new(document: &Document, line: usize, first: usize, end: usize, mut column: usize) -> Self {
         let rope = &document.text;
         let start = rope.line_start(line);
-        let length = rope.line_len(line);
-        let boundary = |col: usize| {
-            if col == 0 || col >= length {
-                length.min(col)
-            } else {
-                movement::snap_to_grapheme(rope, start + col) - start
-            }
-        };
-        let first = boundary(first_col);
-        let end = boundary(first_col + WINDOW_CHARS);
         let mut text = String::new();
         let mut boundaries = vec![0];
-        let mut column = 0;
         for ch in rope.slice(start + first..start + end).chars() {
             if ch == '\t' {
                 let spaces = 4 - column % 4;
@@ -765,6 +833,7 @@ impl DisplayLine {
             first,
             text,
             boundaries,
+            end_cell: column,
         }
     }
 
@@ -802,5 +871,86 @@ impl DisplayLine {
                 }
                 Err(_) => self.boundaries.len() - 1,
             }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cpui::{Context, Offscreen};
+
+    #[test]
+    fn wrapped_rows_and_scrollbar_drags_in_rendered_editor() {
+        let mut document = Document::default();
+        let input = "中文🙂 A\tlong ".repeat(1000);
+        document.text = ropey::Rope::from_str(&input);
+        let mut app = crate::Mempad::new(document, None);
+        let mut ctx = Context::new(crate::themes().0);
+        let mut frame = Offscreen::new(800.0, 540.0, 1.0).unwrap();
+        ctx.frame(&mut frame, &mut app);
+        ctx.frame(&mut frame, &mut app);
+        let rows = app.editor.layout.rows();
+        assert!(rows > 20);
+        ctx.input.push_key(Key::Down);
+        ctx.frame(&mut frame, &mut app);
+        assert!(app.editor.document.selection.head > 0);
+        assert_eq!(app.editor.document.text.len_lines(), 1);
+
+        // Locate the actual painted thumb, then drag it through normal input routing.
+        let pixel = |target: &Offscreen, x, y| target.snapshot().pixels[y * 800 + x] & 0xffffffu32;
+        let x = 795usize;
+        let y = (0..510usize)
+            .find(|&y| (0..12).all(|dy| pixel(&frame, x, y + dy) == 0x6c707e))
+            .unwrap();
+        ctx.input.push_key(Key::End);
+        ctx.frame(&mut frame, &mut app);
+        let selection = app.editor.document.selection;
+        assert_eq!(app.editor.upstream, Some(selection.head));
+        let second = app.editor.layout.row(1).1;
+        assert_eq!(selection.head, second[0].end);
+        ctx.input.pointer = Some((x as f32, y as f32 + 5.0));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut frame, &mut app);
+        ctx.input.pointer = Some((x as f32, 260.0));
+        ctx.frame(&mut frame, &mut app);
+        assert!(app.editor.top > 100.0);
+        ctx.input.down = false;
+        ctx.input.released = true;
+        ctx.frame(&mut frame, &mut app);
+
+        let font = Font::mono(DEFAULT_FONT_SIZE);
+        let fonts = FontSystem::new(&cpui::FontSet::default()).unwrap();
+        let metrics = fonts.metrics(font);
+        let row = ((metrics.ascent + metrics.descent).max(DEFAULT_FONT_SIZE) + 6.0).ceil();
+        let old_top = app.editor.layout.row(app.editor.line_at(0.0, row)).1[0].first;
+        let mut wider = Offscreen::new(1000.0, 540.0, 1.0).unwrap();
+        ctx.frame(&mut wider, &mut app);
+        ctx.frame(&mut wider, &mut app);
+        assert!(app.editor.layout.rows() < rows);
+        let new_top = &app.editor.layout.row(app.editor.line_at(0.0, row)).1[0];
+        assert!((new_top.first..new_top.end).contains(&old_top));
+
+        app.editor.wrap = false;
+        ctx.frame(&mut frame, &mut app);
+        ctx.frame(&mut frame, &mut app);
+        assert_eq!(app.editor.layout.rows(), 1);
+        assert_eq!(app.editor.top, 0.0);
+        let (x, y) = (300..540usize)
+            .find_map(|y| {
+                (0..180usize)
+                    .find(|&x| (0..15).all(|dx| pixel(&frame, x + dx, y) == 0x6c707e))
+                    .map(|x| (x, y))
+            })
+            .unwrap();
+        ctx.input.pointer = Some((x as f32 + 5.0, y as f32));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut frame, &mut app);
+        ctx.input.pointer = Some((799.0, y as f32));
+        ctx.frame(&mut frame, &mut app);
+        assert!(app.editor.left > app.editor.layout.width - 800.0);
+        assert_eq!(app.editor.document.selection, selection);
+        assert_eq!(app.editor.document.text.to_string(), input);
     }
 }

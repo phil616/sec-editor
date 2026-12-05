@@ -21,6 +21,7 @@ enum Command {
     ZoomReset,
     Syntax,
     Font(FontKind),
+    Wrap,
     TabIndent,
     Theme(Appearance),
     Fullscreen,
@@ -118,9 +119,10 @@ fn view() -> [Item; 8] {
     ]
 }
 
-fn format() -> [Item; if cfg!(windows) { 8 } else { 4 }] {
+fn format() -> [Item; if cfg!(windows) { 9 } else { 5 }] {
     use Command::*;
     [
+        action("自动换行", "", Wrap),
         action("系统等宽字体", "", Font(FontKind::Mono)),
         action("系统界面字体", "", Font(FontKind::Ui)),
         #[cfg(windows)]
@@ -293,6 +295,7 @@ impl Mempad {
     fn checked(&self, command: Command) -> bool {
         match command {
             Command::Mask => self.masked,
+            Command::Wrap => self.editor.wrap,
             Command::Syntax => self.editor.syntax_colors,
             Command::Font(font) => self.editor.font_kind.unwrap_or(FontKind::Mono) == font,
             Command::TabIndent => self.editor.tab_indent,
@@ -329,6 +332,10 @@ impl Mempad {
             Command::ZoomOut => self.editor.zoom(-1.0),
             Command::ZoomReset => self.editor.reset_zoom(),
             Command::Syntax => self.editor.syntax_colors = !self.editor.syntax_colors,
+            Command::Wrap => {
+                self.editor.wrap = !self.editor.wrap;
+                self.editor.reveal = true;
+            }
             Command::Font(font) => {
                 self.editor.font_kind = Some(font);
                 self.editor.reveal = true;
